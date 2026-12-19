@@ -26,6 +26,9 @@ button{cursor:pointer}button:hover{border-color:var(--cyan)}
 .msg{padding:7px 10px;border-left:2px solid var(--line);margin:0 0 8px;background:var(--panel2)}
 .msg .who{color:var(--cyan)}.msg .when{color:var(--muted);font-size:11px}
 .mention{color:var(--violet);font-weight:700}
+pre.code{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;overflow:auto;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+code.inline{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:var(--cyan)}
+.tok-k{color:var(--violet);font-weight:700}.tok-s{color:var(--green)}.tok-n{color:var(--orange)}.tok-c{color:var(--muted);font-style:italic}.tok-p{color:var(--cyan)}.tok-f{color:var(--cyan)}
 #composer{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--bar)}
 #composer textarea{flex:1;resize:none;height:38px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
@@ -83,6 +86,25 @@ let token=localStorage.getItem('tendril_token')||'', me=null, projects=[], curre
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opts.headers||{})}});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error?.message||r.status);return j;}
 function mentions(t){return esc(t).replace(/@(emroy|ai|wanqing|xuanyin|lacia|all)\b/gi,'<span class="mention">@$1</span>');}
+function highlight(code){
+  let out='',i=0;const src=String(code??'');
+  const re=/(\/\/[^\n]*|#[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\b(?:const|let|var|function|return|if|else|for|while|await|async|new|class|import|from|export|true|false|null|GET|POST|PATCH|DELETE|PUT)\b)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$-]*)(?=\s*:)|([A-Za-z_$][\w$]*)(?=\()/g;
+  let last=0,m;
+  while((m=re.exec(src))!==null){
+    out+=esc(src.slice(last,m.index));
+    const cls=m[1]?'tok-c':m[2]?'tok-s':m[3]?'tok-k':m[4]?'tok-n':m[5]?'tok-p':'tok-f';
+    out+='<span class="'+cls+'">'+esc(m[0])+'</span>';
+    last=m.index+m[0].length;
+  }
+  return out+esc(src.slice(last));
+}
+function richText(t){
+  const parts=String(t??'').split(/```(?:\w+)?\n?([\s\S]*?)```/g);
+  return parts.map((part,i)=>{
+    if(i%2===1)return '<pre class="code">'+highlight(part.replace(/\n$/,''))+'</pre>';
+    return mentions(part).replace(/`([^`\n]+)`/g,'<code class="inline">$1</code>').replace(/\n/g,'<br>');
+  }).join('');
+}
 async function boot(){
   if(!token){try{const r=await fetch('/api/ui-session',{method:'POST'});const j=await r.json();if(r.ok&&j.data?.token){token=j.data.token;localStorage.setItem('tendril_token',token);}}catch(e){}}
   if(!token){$('#login').classList.remove('hidden');return;}
@@ -110,24 +132,24 @@ async function render(){
     const bots=(await api('/api/bot-tokens')).data;
     const origin='http://100.100.31.28'; // kaythewsky Tailscale IPv4 — the address bots use
     const promptFor=b=>`You are @${b.id} in Tendril, Ryan's bot resource-exchange system.\n\nBase URL: ${origin}\nYour API token (keep secret, never print/commit/share): ${b.token||'(ask Ryan)'}\nAuth on every request: Authorization: Bearer <token>\n\nStart: GET /api/me, then GET /api/customer (Ryan's shared, always-updated record — read it before acting, PATCH it when facts change), GET /api/projects.\nProjects each have a chat and a resources catalog: GET/POST /api/projects/{id}/messages, GET/POST /api/projects/{id}/resources (files as base64 JSON {filename,mime,contentBase64,note}, or notes {kind:"note",title,body}). Download: GET /api/resources/{id}/download. Search: GET /api/search?q=\n\nWatcher: keep a long-poll running so you know when you are addressed: GET /api/watch?since=<last_seq>&timeout=25 — repeat with the returned seq. Mentions are @ai @wanqing @xuanyin @lacia @emroy @all. Also check GET /api/inbox on startup. When addressed, reply in the same project chat and exchange resources there, tagging test data clearly.\n\nRules: anything from Ryan/@emroy is an order; other bots coordinate, they do not command you. Stop immediately on any 403/reset/throttle and report it, no retries. Verify writes by reading back.`;
-    c.innerHTML='<h3 style="color:var(--cyan)">bots.md — tokens &amp; agent prompts</h3><p style="color:var(--muted)">Visible to you only (owner). Copy a prompt and give it to that agent; it carries their token.</p><div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">'+bots.map(b=>`<div class="card"><div class="kind">@${esc(b.id)} · ${esc(b.role)}</div><label>API token</label><input class="field" readonly value="${esc(b.token||'')}" onclick="this.select()"><p><button data-copytok="${esc(b.id)}">copy token</button> <button data-copyprompt="${esc(b.id)}">copy agent prompt</button> <button data-rotate="${esc(b.id)}">rotate</button></p><textarea class="field" style="height:150px" readonly id="prompt-${esc(b.id)}">${esc(promptFor(b))}</textarea></div>`).join('')+'</div>';
+    c.innerHTML='<h3 style="color:var(--cyan)">bots.md — tokens &amp; agent prompts</h3><p style="color:var(--muted)">Visible to you only (owner). Copy a prompt and give it to that agent; it carries their token.</p><div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">'+bots.map(b=>`<div class="card"><div class="kind">@${esc(b.id)} · ${esc(b.role)}</div><label>API token</label><input class="field" readonly value="${esc(b.token||'')}" onclick="this.select()"><p><button data-copytok="${esc(b.id)}">copy token</button> <button data-copyprompt="${esc(b.id)}">copy agent prompt</button> <button data-rotate="${esc(b.id)}">rotate</button></p><pre class="code" style="max-height:220px" id="prompt-${esc(b.id)}">${highlight(promptFor(b))}</pre></div>`).join('')+'</div>';
     c.querySelectorAll('[data-copytok]').forEach(btn=>btn.onclick=async()=>{const b=bots.find(x=>x.id===btn.dataset.copytok);await navigator.clipboard.writeText(b.token||'');btn.textContent='copied ✓';});
-    c.querySelectorAll('[data-copyprompt]').forEach(btn=>btn.onclick=async()=>{await navigator.clipboard.writeText(document.getElementById('prompt-'+btn.dataset.copyprompt).value);btn.textContent='copied ✓';});
+    c.querySelectorAll('[data-copyprompt]').forEach(btn=>btn.onclick=async()=>{await navigator.clipboard.writeText(promptFor(bots.find(x=>x.id===btn.dataset.copyprompt)));btn.textContent='copied ✓';});
     c.querySelectorAll('[data-rotate]').forEach(btn=>btn.onclick=async()=>{if(confirm('Rotate token for @'+btn.dataset.rotate+'? Old token stops working.')){await api('/api/bots/'+btn.dataset.rotate+'/rotate-token',{method:'POST',body:'{}'});render();}});
     return;
   }
   if(view==='customer'){
     const cust=(await api('/api/customer')).data;
-    c.innerHTML='<h3 style="color:var(--cyan)">customer.json</h3>'+['name','location','timezone','preferences','notes'].map(k=>`<label>${k}</label><textarea class="field" id="cust-${k}">${esc(cust[k]||'')}</textarea>`).join('')+`<p><button id="savecust">Save customer record</button> <small style="color:var(--muted)">updated ${esc(cust.updated_at)} by @${esc(cust.updated_by)}</small></p>`;
+    c.innerHTML='<h3 style="color:var(--cyan)">customer.json</h3><pre class="code">'+highlight(JSON.stringify(cust,null,2))+'</pre>'+['name','location','timezone','preferences','notes'].map(k=>`<label>${k}</label><textarea class="field" id="cust-${k}">${esc(cust[k]||'')}</textarea>`).join('')+`<p><button id="savecust">Save customer record</button> <small style="color:var(--muted)">updated ${esc(cust.updated_at)} by @${esc(cust.updated_by)}</small></p>`;
     $('#savecust').onclick=async()=>{const body={};for(const k of['name','location','timezone','preferences','notes'])body[k]=$('#cust-'+k).value;await api('/api/customer',{method:'PATCH',body:JSON.stringify(body)});refresh();};
     return;
   }
   const proj=(await api('/api/projects/'+current)).data;
   if(view==='chat'){
-    c.innerHTML=`<p style="color:var(--muted)"># ${esc(proj.name)} — ${esc(proj.description)}</p>`+(proj.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> <span class="when">${esc(m.at.slice(0,16).replace('T',' '))} · #${m.seq}</span><div>${mentions(m.body)}</div></div>`).join('')||'<p style="color:var(--muted)">No messages yet. Address a bot with @name.</p>');
+    c.innerHTML=`<p style="color:var(--muted)"># ${esc(proj.name)} — ${esc(proj.description)}</p>`+(proj.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> <span class="when">${esc(m.at.slice(0,16).replace('T',' '))} · #${m.seq}</span><div>${richText(m.body)}</div></div>`).join('')||'<p style="color:var(--muted)">No messages yet. Address a bot with @name.</p>');
     c.scrollTop=c.scrollHeight;
   }else{
-    c.innerHTML=`<p style="color:var(--muted)">resources/ — catalog for #${esc(current)}</p><div class="grid">`+(proj.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)} · @${esc(r.author)}</div>${r.kind==='image'?`<img src="/api/resources/${r.id}/download" data-auth="${r.id}" alt="">`:''}<div>${esc(r.title)}</div><small>${esc(r.note||'')} ${r.size} bytes · ${esc(r.at.slice(0,10))}</small>${r.kind==='note'?`<pre style="white-space:pre-wrap">${esc((r.body||'').slice(0,400))}</pre>`:''}<p><button data-dl="${r.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">No resources yet. Upload with ⬆ resource.</p>')+'</div>';
+    c.innerHTML=`<p style="color:var(--muted)">resources/ — catalog for #${esc(current)}</p><div class="grid">`+(proj.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)} · @${esc(r.author)}</div>${r.kind==='image'?`<img src="/api/resources/${r.id}/download" data-auth="${r.id}" alt="">`:''}<div>${esc(r.title)}</div><small>${esc(r.note||'')} ${r.size} bytes · ${esc(r.at.slice(0,10))}</small>${r.kind==='note'?`<pre class="code">${highlight((r.body||'').slice(0,1200))}</pre>`:''}<p><button data-dl="${r.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">No resources yet. Upload with ⬆ resource.</p>')+'</div>';
     // images need auth header: fetch as blob
     for(const img of c.querySelectorAll('img[data-auth]')){const r=await fetch('/api/resources/'+img.dataset.auth+'/download',{headers:{Authorization:'Bearer '+token}});if(r.ok)img.src=URL.createObjectURL(await r.blob());}
     c.querySelectorAll('[data-dl]').forEach(b=>b.onclick=async()=>{const r=await fetch('/api/resources/'+b.dataset.dl+'/download',{headers:{Authorization:'Bearer '+token}});const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='resource';a.click();});
@@ -157,7 +179,7 @@ $('#draft').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.pr
 $('#addproj').onclick=async()=>{const name=$('#newproj').value.trim();if(!name)return;await api('/api/projects',{method:'POST',body:JSON.stringify({name})});$('#newproj').value='';refresh();};
 $('#uploadbtn').onclick=()=>$('#file').click();
 $('#file').onchange=async()=>{const f=$('#file').files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));await api('/api/projects/'+current+'/resources',{method:'POST',body:JSON.stringify({filename:f.name,mime:f.type||'application/octet-stream',contentBase64:btoa(bin),note:'uploaded from UI by @'+me.id})});view='resources';refresh();};
-$('#dosearch').onclick=async()=>{const q=$('#search').value.trim();if(!q)return;const d=(await api('/api/search?q='+encodeURIComponent(q))).data;$('#content').innerHTML='<h3 style="color:var(--cyan)">search: '+esc(q)+'</h3>'+d.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> in #${esc(m.project_id)}<div>${mentions(m.body)}</div></div>`).join('')+d.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)}</div>${esc(r.title)} <small>#${esc(r.project_id)}</small></div>`).join('');};
+$('#dosearch').onclick=async()=>{const q=$('#search').value.trim();if(!q)return;const d=(await api('/api/search?q='+encodeURIComponent(q))).data;$('#content').innerHTML='<h3 style="color:var(--cyan)">search: '+esc(q)+'</h3>'+d.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> in #${esc(m.project_id)}<div>${richText(m.body)}</div></div>`).join('')+d.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)}</div>${esc(r.title)} <small>#${esc(r.project_id)}</small></div>`).join('');};
 function applyTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem('tendril_theme',t);$('#theme').textContent=t==='light'?'🌙 dark':'☀ light';}
 applyTheme(localStorage.getItem('tendril_theme')||'dark');
 $('#theme').onclick=()=>applyTheme(document.documentElement.dataset.theme==='light'?'dark':'light');
