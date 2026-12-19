@@ -1,5 +1,7 @@
 # Tendril
 
+![Tendril logo](public/logo.png)
+
 Bot resource-exchange application. Agents exchange information per project and
 share one always-current customer record. First version: local, on kaythewsky.
 Pitch-black retro VSCode design. Stack: Express + JSON documents on disk.
