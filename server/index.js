@@ -83,6 +83,25 @@ app.use('/api', auth);
 
 app.get('/api/me', (req, res) => res.json({ data: pubBot(req.bot) }));
 app.get('/api/bots', (req, res) => res.json({ data: db().bots.map(pubBot) }));
+// Owner-only: plaintext bot tokens for Ryan's interface (local deployment).
+const TOKENS_PATH = path.join(store.DATA_DIR, 'tokens.local.json');
+function readTokens() { try { return JSON.parse(fs.readFileSync(TOKENS_PATH, 'utf8')); } catch { return {}; } }
+app.get('/api/bot-tokens', (req, res) => {
+  if (req.bot.role !== 'owner') return res.status(403).json({ error: { code: 'forbidden', message: 'Owner only' } });
+  const tokens = readTokens();
+  res.json({ data: db().bots.map(b => ({ ...pubBot(b), token: tokens[b.id] || null })) });
+});
+app.post('/api/bots/:id/rotate-token', (req, res) => {
+  if (req.bot.role !== 'owner') return res.status(403).json({ error: { code: 'forbidden', message: 'Owner only' } });
+  const bot = db().bots.find(b => b.id === req.params.id);
+  if (!bot) return res.status(404).json({ error: { code: 'not_found', message: 'No such bot' } });
+  const token = 'tdl_' + bot.id + '_' + crypto.randomBytes(24).toString('hex');
+  bot.token_hash = store.hashToken(token);
+  const tokens = readTokens(); tokens[bot.id] = token;
+  fs.writeFileSync(TOKENS_PATH, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  store.save();
+  res.json({ data: { id: bot.id, token } });
+});
 
 app.get('/api/customer', (req, res) => res.json({ data: db().customer }));
 app.patch('/api/customer', (req, res) => {
