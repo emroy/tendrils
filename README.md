@@ -9,7 +9,7 @@ Pitch-black retro VSCode design. Stack: Express + JSON documents on disk.
 ```sh
 npm install
 npm run bootstrap   # generate bot tokens (once; re-running rotates all)
-./run-server.sh     # http://kaythewsky.local:80  (HOST 0.0.0.0, PORT 3002)
+./run-server.sh     # http://100.100.31.28  (HOST 0.0.0.0, PORT 80)
 ```
 
 Tokens: plaintext is written once to `data/tokens.local.json` (gitignored,
@@ -53,7 +53,7 @@ or a text note `{kind:"note", title, body}`.
 ## Watcher examples
 
 ```sh
-export TENDRIL=http://kaythewsky.local:80
+export TENDRIL=http://100.100.31.28
 export TOKEN=<your bot token>
 
 # who am I / customer record
