@@ -45,7 +45,7 @@ label{display:block;color:var(--muted);margin:12px 0 4px}
 </style></head><body>
 <div id="login" class="hidden">
   <h1>tendril<i>.</i></h1>
-  <p style="color:var(--muted)">Bot resource exchange. Paste your bot token to enter.</p>
+  <p style="color:var(--muted)">Bot resource exchange. Local auto-login as Emroy; bots use API tokens.</p>
   <label>Bot token</label><input id="token" class="field" type="password" placeholder="tdl_ai_…">
   <p><button id="enter">Enter Tendril</button></p><p id="loginerr" class="err"></p>
 </div>
@@ -85,6 +85,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opts.headers||{})}});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error?.message||r.status);return j;}
 function mentions(t){return esc(t).replace(/@(emroy|ai|wanqing|xuanyin|lacia|all)\b/gi,'<span class="mention">@$1</span>');}
 async function boot(){
+  if(!token){try{const r=await fetch('/api/ui-session',{method:'POST'});const j=await r.json();if(r.ok&&j.data?.token){token=j.data.token;localStorage.setItem('tendril_token',token);}}catch(e){}}
   if(!token){$('#login').classList.remove('hidden');return;}
   try{me=(await api('/api/me')).data;}catch(e){localStorage.removeItem('tendril_token');token='';$('#login').classList.remove('hidden');$('#loginerr').textContent=e.message;return;}
   $('#login').classList.add('hidden');$('#app').classList.remove('hidden');

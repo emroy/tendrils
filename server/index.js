@@ -3,6 +3,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const store = require('./store');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -37,7 +38,11 @@ function auth(req, res, next) {
   const token = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
   if (!token) return res.status(401).json({ error: { code: 'unauthenticated', message: 'Bearer token required' } });
   const hash = store.hashToken(token);
-  const bot = db().bots.find(b => b.token_hash && b.token_hash === hash);
+  let bot = db().bots.find(b => b.token_hash && b.token_hash === hash);
+  if (!bot) {
+    const sess = (db().sessions || []).find(x => x.token_hash === hash && new Date(x.expires_at) > new Date());
+    if (sess) bot = db().bots.find(b => b.id === sess.bot_id);
+  }
   if (!bot) return res.status(401).json({ error: { code: 'unauthenticated', message: 'Invalid token' } });
   bot.last_seen_at = new Date().toISOString();
   store.save();
@@ -58,6 +63,22 @@ function parseMentions(text) {
 const slug = s => String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 
 app.get('/api/health', (req, res) => res.json({ data: { ok: true, app: 'tendril', version: '0.1.0', seq: db().seq, projects: db().projects.length } }));
+// Ryan's UI is local-only for now: auto-login as emroy from private addresses.
+// Bots always use API tokens. If Tendril is ever deployed publicly, set
+// TENDRIL_PUBLIC=1 to disable this and use passkey login for Ryan instead.
+function isPrivateIp(ip) {
+  ip = String(ip || '').replace('::ffff:', '');
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('192.168.') || ip.startsWith('10.') || /^172\.(1[6-9]|2\d|3[01])\./.test(ip) || ip.startsWith('100.');
+}
+app.post('/api/ui-session', (req, res) => {
+  if (process.env.TENDRIL_PUBLIC === '1') return res.status(403).json({ error: { code: 'forbidden', message: 'Auto-login disabled in public deployment; passkey login required' } });
+  if (!isPrivateIp(req.socket.remoteAddress)) return res.status(403).json({ error: { code: 'forbidden', message: 'Auto-login is local-network only' } });
+  const token = 'tdl_ui_' + crypto.randomBytes(24).toString('hex');
+  db().sessions = (db().sessions || []).filter(x => new Date(x.expires_at) > new Date());
+  db().sessions.push({ token_hash: store.hashToken(token), bot_id: 'emroy', created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 30 * 864e5).toISOString() });
+  store.save();
+  res.json({ data: { token, bot: 'emroy', auto: true } });
+});
 app.use('/api', auth);
 
 app.get('/api/me', (req, res) => res.json({ data: pubBot(req.bot) }));

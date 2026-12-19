@@ -38,6 +38,7 @@ function seed() {
       { id: 'book-writer', name: 'Book Writer', description: 'Book Writer app, chapters and image queue.', created_by: 'system', created_at: now },
       { id: 'emroy-website', name: 'Emroy Website', description: 'emroy.github.io portfolio and Terminal E identity.', created_by: 'system', created_at: now },
     ],
+    sessions: [],
     messages: [],
     resources: [],
     events: [],
@@ -54,6 +55,7 @@ function load() {
     db = seed();
     save();
   }
+  if (!db.sessions) db.sessions = [];
   return db;
 }
 
