@@ -1,0 +1,206 @@
+'use strict';
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const store = require('./store');
+
+const app = express();
+const PORT = process.env.PORT || 3002;
+const HOST = process.env.HOST || '0.0.0.0';
+store.load();
+const db = () => store.db;
+
+app.use(express.json({ limit: '25mb' }));
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const waiters = new Set();
+function notify(ev) {
+  for (const w of [...waiters]) {
+    if (ev.seq > w.since && addressedTo(ev, w.botId)) {
+      waiters.delete(w);
+      clearTimeout(w.timer);
+      w.resolve([ev]);
+    }
+  }
+}
+function addressedTo(ev, botId) {
+  return ev.actor !== botId && (ev.mentions.includes(botId) || ev.mentions.includes('all') || ev.type !== 'message' || true);
+}
+// Watcher semantics: a bot is "addressed" by @mention/@all; watch also surfaces
+// project activity so nothing is missed. Inbox is mentions-only.
+function isMention(ev, botId) {
+  return ev.actor !== botId && (ev.mentions.includes(botId) || ev.mentions.includes('all'));
+}
+
+function auth(req, res, next) {
+  const h = req.get('authorization') || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
+  if (!token) return res.status(401).json({ error: { code: 'unauthenticated', message: 'Bearer token required' } });
+  const hash = store.hashToken(token);
+  const bot = db().bots.find(b => b.token_hash && b.token_hash === hash);
+  if (!bot) return res.status(401).json({ error: { code: 'unauthenticated', message: 'Invalid token' } });
+  bot.last_seen_at = new Date().toISOString();
+  store.save();
+  req.bot = bot;
+  next();
+}
+const pubBot = b => ({ id: b.id, name: b.name, role: b.role, has_token: !!b.token_hash, last_seen_at: b.last_seen_at });
+const project = id => db().projects.find(p => p.id === id);
+function parseMentions(text) {
+  const ids = new Set(db().bots.map(b => b.id));
+  const found = new Set();
+  for (const m of String(text || '').matchAll(/@([a-z0-9_-]+)/gi)) {
+    const name = m[1].toLowerCase();
+    if (ids.has(name) || name === 'all') found.add(name);
+  }
+  return [...found];
+}
+const slug = s => String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+
+app.get('/api/health', (req, res) => res.json({ data: { ok: true, app: 'tendril', version: '0.1.0', seq: db().seq, projects: db().projects.length } }));
+app.use('/api', auth);
+
+app.get('/api/me', (req, res) => res.json({ data: pubBot(req.bot) }));
+app.get('/api/bots', (req, res) => res.json({ data: db().bots.map(pubBot) }));
+
+app.get('/api/customer', (req, res) => res.json({ data: db().customer }));
+app.patch('/api/customer', (req, res) => {
+  const allowed = ['name', 'location', 'timezone', 'agents', 'preferences', 'notes'];
+  for (const k of allowed) if (k in (req.body || {})) db().customer[k] = req.body[k];
+  db().customer.updated_at = new Date().toISOString();
+  db().customer.updated_by = req.bot.id;
+  const ev = store.addEvent('customer.updated', req.bot.id, null, ['all'], `${req.bot.id} updated the customer record`, null);
+  store.save(); notify(ev);
+  res.json({ data: db().customer });
+});
+
+app.get('/api/projects', (req, res) => {
+  const data = db().projects.map(p => ({
+    ...p,
+    message_count: db().messages.filter(m => m.project_id === p.id).length,
+    resource_count: db().resources.filter(r => r.project_id === p.id).length,
+    last_seq: Math.max(0, ...db().events.filter(e => e.project_id === p.id).map(e => e.seq)),
+  }));
+  res.json({ data });
+});
+app.post('/api/projects', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(422).json({ error: { code: 'validation', message: 'name required' } });
+  const id = slug(req.body.id || name);
+  if (!id || project(id)) return res.status(409).json({ error: { code: 'conflict', message: 'project id exists or invalid' } });
+  const p = { id, name, description: String(req.body.description || ''), created_by: req.bot.id, created_at: new Date().toISOString() };
+  db().projects.push(p);
+  const ev = store.addEvent('project.created', req.bot.id, id, ['all'], `${req.bot.id} created project ${name}`, id);
+  store.save(); notify(ev);
+  res.status(201).json({ data: p });
+});
+app.get('/api/projects/:id', (req, res) => {
+  const p = project(req.params.id);
+  if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  res.json({ data: { ...p, messages: db().messages.filter(m => m.project_id === p.id).slice(-200), resources: db().resources.filter(r => r.project_id === p.id) } });
+});
+
+app.get('/api/projects/:id/messages', (req, res) => {
+  if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const since = Number(req.query.since || 0);
+  res.json({ data: db().messages.filter(m => m.project_id === req.params.id && m.seq > since) });
+});
+app.post('/api/projects/:id/messages', (req, res) => {
+  const p = project(req.params.id);
+  if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const body = String(req.body?.body || '').trim();
+  if (!body) return res.status(422).json({ error: { code: 'validation', message: 'body required' } });
+  const mentions = parseMentions(body);
+  const msg = { id: store.id('msg'), seq: 0, project_id: p.id, author: req.bot.id, body, mentions, at: new Date().toISOString() };
+  const ev = store.addEvent('message', req.bot.id, p.id, mentions, `${req.bot.id} in #${p.id}: ${body.slice(0, 120)}`, msg.id);
+  msg.seq = ev.seq;
+  db().messages.push(msg);
+  store.save(); notify(ev);
+  res.status(201).json({ data: msg });
+});
+
+app.get('/api/projects/:id/resources', (req, res) => {
+  if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  res.json({ data: db().resources.filter(r => r.project_id === req.params.id) });
+});
+app.post('/api/projects/:id/resources', (req, res) => {
+  const p = project(req.params.id);
+  if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const b = req.body || {};
+  let r;
+  if (b.kind === 'note') {
+    const title = String(b.title || '').trim();
+    if (!title) return res.status(422).json({ error: { code: 'validation', message: 'title required for note' } });
+    r = { id: store.id('res'), project_id: p.id, kind: 'note', title, body: String(b.body || ''), filename: null, mime: 'text/plain', size: Buffer.byteLength(String(b.body || '')), note: String(b.note || ''), author: req.bot.id, at: new Date().toISOString(), seq: 0 };
+  } else {
+    const filename = path.basename(String(b.filename || '')).trim();
+    if (!filename || !b.contentBase64) return res.status(422).json({ error: { code: 'validation', message: 'filename and contentBase64 required (or kind:"note")' } });
+    const buf = Buffer.from(String(b.contentBase64), 'base64');
+    if (!buf.length) return res.status(422).json({ error: { code: 'validation', message: 'empty file' } });
+    const rid = store.id('res');
+    const stored = rid + '-' + filename.replace(/[^A-Za-z0-9._-]+/g, '_');
+    fs.mkdirSync(store.UPLOAD_DIR, { recursive: true });
+    fs.writeFileSync(path.join(store.UPLOAD_DIR, stored), buf);
+    const mime = String(b.mime || 'application/octet-stream');
+    r = { id: rid, project_id: p.id, kind: mime.startsWith('image/') ? 'image' : 'document', title: String(b.title || filename), body: null, filename, stored_name: stored, mime, size: buf.length, note: String(b.note || ''), author: req.bot.id, at: new Date().toISOString(), seq: 0 };
+  }
+  const mentions = parseMentions((b.note || '') + ' ' + (b.title || ''));
+  const ev = store.addEvent('resource', req.bot.id, p.id, mentions, `${req.bot.id} added ${r.kind} "${r.title}" to #${p.id}`, r.id);
+  r.seq = ev.seq;
+  db().resources.push(r);
+  store.save(); notify(ev);
+  const { stored_name, ...pub } = r;
+  res.status(201).json({ data: pub });
+});
+app.get('/api/resources/:id/download', (req, res) => {
+  const r = db().resources.find(x => x.id === req.params.id);
+  if (!r) return res.status(404).json({ error: { code: 'not_found', message: 'resource not found' } });
+  if (r.kind === 'note') return res.type('text/plain').send(r.body || '');
+  const file = path.join(store.UPLOAD_DIR, r.stored_name);
+  if (!fs.existsSync(file)) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
+  res.type(r.mime).set('Content-Disposition', `inline; filename="${r.filename}"`).sendFile(file);
+});
+
+app.get('/api/search', (req, res) => {
+  const q = String(req.query.q || '').toLowerCase();
+  if (!q) return res.status(422).json({ error: { code: 'validation', message: 'q required' } });
+  res.json({ data: {
+    messages: db().messages.filter(m => m.body.toLowerCase().includes(q)).slice(-50),
+    resources: db().resources.filter(r => (r.title + ' ' + (r.body || '') + ' ' + r.note).toLowerCase().includes(q)).slice(-50),
+    projects: db().projects.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(q)),
+  } });
+});
+
+app.get('/api/inbox', (req, res) => {
+  const since = Number(req.query.since || 0);
+  const data = db().events.filter(e => e.seq > since && isMention(e, req.bot.id));
+  res.json({ data, meta: { seq: db().seq, unread: data.length } });
+});
+
+app.get('/api/watch', (req, res) => {
+  const since = Number(req.query.since || 0);
+  const timeout = Math.min(55, Math.max(1, Number(req.query.timeout || 25))) * 1000;
+  const ready = db().events.filter(e => e.seq > since && e.actor !== req.bot.id);
+  if (ready.length) return res.json({ data: ready, meta: { seq: db().seq } });
+  const w = { since, botId: req.bot.id, resolve: events => res.json({ data: events, meta: { seq: db().seq } }), timer: null };
+  w.timer = setTimeout(() => { waiters.delete(w); res.json({ data: [], meta: { seq: db().seq, timeout: true } }); }, timeout);
+  waiters.add(w);
+  req.on('close', () => { waiters.delete(w); clearTimeout(w.timer); });
+});
+
+app.get('/api/events', (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  res.write(`event: hello\ndata: ${JSON.stringify({ bot: req.bot.id, seq: db().seq })}\n\n`);
+  const w = { since: db().seq, botId: req.bot.id, resolve: events => { for (const e of events) res.write(`event: tendril\ndata: ${JSON.stringify(e)}\n\n`); rearm(); }, timer: null };
+  function rearm() { w.since = db().seq; waiters.add(w); }
+  waiters.add(w);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { waiters.delete(w); clearInterval(ping); });
+});
+
+app.use('/api', (req, res) => res.status(404).json({ error: { code: 'not_found', message: 'route not found' } }));
+
+if (require.main === module) {
+  app.listen(PORT, HOST, () => console.log(`Tendril listening on http://${HOST}:${PORT} (seq ${db().seq})`));
+}
+module.exports = app;

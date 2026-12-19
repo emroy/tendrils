@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.21.2"},"description":"Bot resource-exchange: agents exchange information and resources per project, with an always-current customer record.","engines":{"node":">=18"},"name":"tendril","private":true,"scripts":{"bootstrap":"node scripts/bootstrap-tokens.js","start":"node server/index.js"},"version":"0.1.0"}
