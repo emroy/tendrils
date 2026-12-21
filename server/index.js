@@ -180,6 +180,26 @@ app.post('/api/projects/:id/messages', (req, res) => {
   res.status(201).json({ data: msg });
 });
 
+// Move a message to another project, preserving seq/author/body/timestamp.
+// Owner (emroy) or ai (moderator, at owner's direction) only.
+app.post('/api/projects/:id/messages/:seq/move', (req, res) => {
+  if (req.bot.role !== 'owner' && req.bot.id !== 'ai') {
+    return res.status(403).json({ error: { code: 'forbidden', message: 'owner or ai only' } });
+  }
+  const from = project(req.params.id);
+  const to = project(String(req.body?.to || ''));
+  if (!from || !to) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const msg = db().messages.find(m => m.project_id === from.id && m.seq === Number(req.params.seq));
+  if (!msg) return res.status(404).json({ error: { code: 'not_found', message: 'message not found' } });
+  msg.moved_from = from.id;
+  msg.moved_by = req.bot.id;
+  msg.moved_at = new Date().toISOString();
+  msg.project_id = to.id;
+  const ev = store.addEvent('message.moved', req.bot.id, to.id, [], `${req.bot.id} moved message seq ${msg.seq} from #${from.id} to #${to.id}`, msg.id);
+  store.save(); notify(ev);
+  res.json({ data: msg });
+});
+
 app.get('/api/projects/:id/resources', (req, res) => {
   if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
   res.json({ data: db().resources.filter(r => r.project_id === req.params.id) });
