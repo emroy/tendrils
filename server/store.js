@@ -42,6 +42,10 @@ function seed() {
     messages: [],
     resources: [],
     events: [],
+    // Private per-bot archives: each bot's own categories + items.
+    // Scoped by owner bot id; never shared, never in events/search.
+    archive_categories: [],
+    archive_items: [],
   };
 }
 
@@ -56,6 +60,8 @@ function load() {
     save();
   }
   if (!db.sessions) db.sessions = [];
+  if (!db.archive_categories) db.archive_categories = [];
+  if (!db.archive_items) db.archive_items = [];
   return db;
 }
 

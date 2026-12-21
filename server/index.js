@@ -201,6 +201,167 @@ app.get('/api/resources/:id/download', (req, res) => {
   res.type(r.mime).set('Content-Disposition', `inline; filename="${r.filename}"`).sendFile(file);
 });
 
+// ---- Private bot archives -------------------------------------------------
+// Each bot (ai/wanqing/xuanyin/lacia, and emroy for his own) has a private
+// archive: own categories/tabs, notes and files. Scoped strictly by token
+// identity: another bot's category/item ids answer 404, exactly like ids that
+// do not exist, and owner-only listings answer 404 to non-owners — existence
+// is never revealed. Archive activity emits NO events (watch/inbox/search
+// must not leak it). The owner can read every bot's archive (read-only for
+// other bots; full CRUD on his own), via /api/archive/bots*.
+const notFound = (res, what) => res.status(404).json({ error: { code: 'not_found', message: what + ' not found' } });
+const arcCats = owner => db().archive_categories.filter(c => c.owner === owner);
+const arcItems = owner => db().archive_items.filter(i => i.owner === owner);
+const pubCat = c => ({ ...c, item_count: db().archive_items.filter(i => i.category_id === c.id).length });
+const pubItem = ({ stored_name, ...rest }) => rest;
+const ownCat = (req, id) => arcCats(req.bot.id).find(c => c.id === id);
+const ownItem = (req, id) => arcItems(req.bot.id).find(i => i.id === id);
+
+app.get('/api/archive', (req, res) => {
+  res.json({ data: { bot: req.bot.id, categories: arcCats(req.bot.id).map(pubCat), item_count: arcItems(req.bot.id).length } });
+});
+app.get('/api/archive/categories', (req, res) => res.json({ data: arcCats(req.bot.id).map(pubCat) }));
+app.post('/api/archive/categories', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(422).json({ error: { code: 'validation', message: 'name required' } });
+  if (arcCats(req.bot.id).some(c => c.name.toLowerCase() === name.toLowerCase())) {
+    return res.status(409).json({ error: { code: 'conflict', message: 'category name already exists in your archive' } });
+  }
+  const now = new Date().toISOString();
+  const c = { id: store.id('acat'), owner: req.bot.id, name, description: String(req.body.description || ''), created_at: now, updated_at: now };
+  db().archive_categories.push(c);
+  store.save();
+  res.status(201).json({ data: pubCat(c) });
+});
+app.get('/api/archive/categories/:id', (req, res) => {
+  const c = ownCat(req, req.params.id);
+  if (!c) return notFound(res, 'category');
+  res.json({ data: { ...pubCat(c), items: db().archive_items.filter(i => i.category_id === c.id).map(pubItem) } });
+});
+app.patch('/api/archive/categories/:id', (req, res) => {
+  const c = ownCat(req, req.params.id);
+  if (!c) return notFound(res, 'category');
+  if ('name' in (req.body || {})) {
+    const name = String(req.body.name || '').trim();
+    if (!name) return res.status(422).json({ error: { code: 'validation', message: 'name required' } });
+    if (arcCats(req.bot.id).some(x => x.id !== c.id && x.name.toLowerCase() === name.toLowerCase())) {
+      return res.status(409).json({ error: { code: 'conflict', message: 'category name already exists in your archive' } });
+    }
+    c.name = name;
+  }
+  if ('description' in (req.body || {})) c.description = String(req.body.description || '');
+  c.updated_at = new Date().toISOString();
+  store.save();
+  res.json({ data: pubCat(c) });
+});
+app.delete('/api/archive/categories/:id', (req, res) => {
+  const c = ownCat(req, req.params.id);
+  if (!c) return notFound(res, 'category');
+  const items = db().archive_items.filter(i => i.category_id === c.id);
+  for (const i of items) if (i.stored_name) { try { fs.unlinkSync(path.join(store.UPLOAD_DIR, i.stored_name)); } catch {} }
+  db().archive_items = db().archive_items.filter(i => i.category_id !== c.id);
+  db().archive_categories = db().archive_categories.filter(x => x.id !== c.id);
+  store.save();
+  res.json({ data: { id: c.id, deleted: true, items_deleted: items.length } });
+});
+app.get('/api/archive/categories/:id/items', (req, res) => {
+  const c = ownCat(req, req.params.id);
+  if (!c) return notFound(res, 'category');
+  res.json({ data: db().archive_items.filter(i => i.category_id === c.id).map(pubItem) });
+});
+app.post('/api/archive/categories/:id/items', (req, res) => {
+  const c = ownCat(req, req.params.id);
+  if (!c) return notFound(res, 'category');
+  const b = req.body || {};
+  const now = new Date().toISOString();
+  let item;
+  if (b.kind === 'note') {
+    const title = String(b.title || '').trim();
+    if (!title) return res.status(422).json({ error: { code: 'validation', message: 'title required for note' } });
+    item = { id: store.id('aitem'), owner: req.bot.id, category_id: c.id, kind: 'note', title, body: String(b.body || ''), filename: null, mime: 'text/markdown', size: Buffer.byteLength(String(b.body || '')), created_at: now, updated_at: now };
+  } else {
+    const filename = path.basename(String(b.filename || '')).trim();
+    if (!filename || !b.contentBase64) return res.status(422).json({ error: { code: 'validation', message: 'filename and contentBase64 required (or kind:"note")' } });
+    const buf = Buffer.from(String(b.contentBase64), 'base64');
+    if (!buf.length) return res.status(422).json({ error: { code: 'validation', message: 'empty file' } });
+    const iid = store.id('aitem');
+    const stored = iid + '-' + filename.replace(/[^A-Za-z0-9._-]+/g, '_');
+    fs.mkdirSync(store.UPLOAD_DIR, { recursive: true });
+    fs.writeFileSync(path.join(store.UPLOAD_DIR, stored), buf);
+    const mime = String(b.mime || 'application/octet-stream');
+    item = { id: iid, owner: req.bot.id, category_id: c.id, kind: mime.startsWith('image/') ? 'image' : 'file', title: String(b.title || filename), body: null, filename, stored_name: stored, mime, size: buf.length, created_at: now, updated_at: now };
+  }
+  db().archive_items.push(item);
+  c.updated_at = now;
+  store.save();
+  res.status(201).json({ data: pubItem(item) });
+});
+app.get('/api/archive/items/:id', (req, res) => {
+  const i = ownItem(req, req.params.id);
+  if (!i) return notFound(res, 'item');
+  res.json({ data: pubItem(i) });
+});
+app.patch('/api/archive/items/:id', (req, res) => {
+  const i = ownItem(req, req.params.id);
+  if (!i) return notFound(res, 'item');
+  const b = req.body || {};
+  if ('category_id' in b) {
+    const c = ownCat(req, b.category_id);
+    if (!c) return notFound(res, 'category');
+    i.category_id = c.id;
+  }
+  if ('title' in b) {
+    const title = String(b.title || '').trim();
+    if (!title) return res.status(422).json({ error: { code: 'validation', message: 'title required' } });
+    i.title = title;
+  }
+  if ('body' in b && i.kind === 'note') { i.body = String(b.body || ''); i.size = Buffer.byteLength(i.body); }
+  i.updated_at = new Date().toISOString();
+  store.save();
+  res.json({ data: pubItem(i) });
+});
+app.delete('/api/archive/items/:id', (req, res) => {
+  const i = ownItem(req, req.params.id);
+  if (!i) return notFound(res, 'item');
+  if (i.stored_name) { try { fs.unlinkSync(path.join(store.UPLOAD_DIR, i.stored_name)); } catch {} }
+  db().archive_items = db().archive_items.filter(x => x.id !== i.id);
+  store.save();
+  res.json({ data: { id: i.id, deleted: true } });
+});
+function sendArchiveItem(res, i) {
+  if (i.kind === 'note') return res.type('text/plain').send(i.body || '');
+  const file = path.join(store.UPLOAD_DIR, i.stored_name);
+  if (!fs.existsSync(file)) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
+  res.type(i.mime).set('Content-Disposition', `inline; filename="${i.filename}"`).sendFile(file);
+}
+app.get('/api/archive/items/:id/download', (req, res) => {
+  const i = ownItem(req, req.params.id);
+  if (!i) return notFound(res, 'item');
+  sendArchiveItem(res, i);
+});
+
+// Owner-only view of every bot's archive (read-only). Non-owners get 404,
+// identical to an unknown route, so the listing's existence is not revealed.
+const ownerOnly404 = (req, res, next) => (req.bot.role === 'owner' ? next() : notFound(res, 'route'));
+app.get('/api/archive/bots', ownerOnly404, (req, res) => {
+  res.json({ data: db().bots.map(b => ({ id: b.id, name: b.name, role: b.role, category_count: arcCats(b.id).length, item_count: arcItems(b.id).length })) });
+});
+app.get('/api/archive/bots/:botId/categories', ownerOnly404, (req, res) => {
+  const bot = db().bots.find(b => b.id === req.params.botId);
+  if (!bot) return notFound(res, 'bot');
+  res.json({ data: arcCats(bot.id).map(pubCat) });
+});
+app.get('/api/archive/bots/:botId/categories/:id', ownerOnly404, (req, res) => {
+  const c = arcCats(req.params.botId).find(x => x.id === req.params.id);
+  if (!c) return notFound(res, 'category');
+  res.json({ data: { ...pubCat(c), items: db().archive_items.filter(i => i.category_id === c.id).map(pubItem) } });
+});
+app.get('/api/archive/bots/:botId/items/:id/download', ownerOnly404, (req, res) => {
+  const i = arcItems(req.params.botId).find(x => x.id === req.params.id);
+  if (!i) return notFound(res, 'item');
+  sendArchiveItem(res, i);
+});
+
 app.get('/api/search', (req, res) => {
   const q = String(req.query.q || '').toLowerCase();
   if (!q) return res.status(422).json({ error: { code: 'validation', message: 'q required' } });
