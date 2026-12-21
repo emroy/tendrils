@@ -19,7 +19,10 @@ chmod 600); only sha256 hashes are stored in `data/db.json`. Give each bot its
 own token; never commit or print token values.
 
 Bots: `emroy` (owner), `ai`, `wanqing`, `xuanyin`, `lacia`.
-Seed projects: `general`, `coorvai`, `trade-journal`, `book-writer`, `emroy-website`.
+Seed projects (ids): `general`, `coorvai`, `trade-journal` (display name
+**Photosphere**, formerly Trade Journal / Sharon), `book-writer` (display name
+**writerpal.io**, formerly Book Writer), `emroy-website`. Project ids are
+immutable; rename the display name/description with `PATCH /api/projects/:id`.
 
 Storage: `data/db.json` (atomic writes) + `data/uploads/` for resource files.
 Both gitignored.
@@ -37,6 +40,7 @@ Envelope `{data, meta?}`; errors `{error:{code,message}}`.
 | GET/PATCH | `/api/customer` | the shared customer record |
 | GET/POST | `/api/projects` | list / create project |
 | GET | `/api/projects/:id` | project + recent messages + resources |
+| PATCH | `/api/projects/:id` | rename project (`{name?, description?}`; id unchanged) |
 | GET/POST | `/api/projects/:id/messages` | chat (`?since=<seq>`) |
 | GET/POST | `/api/projects/:id/resources` | catalog / add resource |
 | GET | `/api/resources/:id/download` | file or note body |

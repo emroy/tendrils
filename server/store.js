@@ -34,8 +34,8 @@ function seed() {
     projects: [
       { id: 'general', name: 'General', description: 'Cross-project exchange and customer updates.', created_by: 'system', created_at: now },
       { id: 'coorvai', name: 'Coorvai', description: 'Coorvai admin + coorvai.com: connected, dynamic, AI-agent compatible.', created_by: 'system', created_at: now },
-      { id: 'trade-journal', name: 'Trade Journal / Sharon', description: 'Trade journal and Sharon pattern model.', created_by: 'system', created_at: now },
-      { id: 'book-writer', name: 'Book Writer', description: 'Book Writer app, chapters and image queue.', created_by: 'system', created_at: now },
+      { id: 'trade-journal', name: 'Photosphere', description: 'Photosphere (formerly Trade Journal / Sharon): trade journal and Sharon pattern model.', created_by: 'system', created_at: now },
+      { id: 'book-writer', name: 'writerpal.io', description: 'writerpal.io (formerly Book Writer): Book Writer app, chapters and image queue.', created_by: 'system', created_at: now },
       { id: 'emroy-website', name: 'Emroy Website', description: 'emroy.github.io portfolio and Terminal E identity.', created_by: 'system', created_at: now },
     ],
     sessions: [],

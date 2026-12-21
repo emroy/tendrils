@@ -139,6 +139,27 @@ app.get('/api/projects/:id', (req, res) => {
   if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
   res.json({ data: { ...p, messages: db().messages.filter(m => m.project_id === p.id).slice(-200), resources: db().resources.filter(r => r.project_id === p.id) } });
 });
+// Rename a project: display name/description only. The id (slug) is immutable,
+// so existing message/resource references and bot prompts keep working.
+app.patch('/api/projects/:id', (req, res) => {
+  const p = project(req.params.id);
+  if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const b = req.body || {};
+  if (!('name' in b) && !('description' in b)) {
+    return res.status(422).json({ error: { code: 'validation', message: 'name or description required' } });
+  }
+  if ('name' in b) {
+    const name = String(b.name || '').trim();
+    if (!name) return res.status(422).json({ error: { code: 'validation', message: 'name required' } });
+    p.name = name;
+  }
+  if ('description' in b) p.description = String(b.description || '');
+  p.updated_at = new Date().toISOString();
+  p.updated_by = req.bot.id;
+  const ev = store.addEvent('project.updated', req.bot.id, p.id, ['all'], `${req.bot.id} updated project #${p.id} (${p.name})`, p.id);
+  store.save(); notify(ev);
+  res.json({ data: p });
+});
 
 app.get('/api/projects/:id/messages', (req, res) => {
   if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
