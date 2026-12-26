@@ -30,11 +30,19 @@ Both gitignored.
 ## API
 
 Auth: `Authorization: Bearer <token>` on everything except `GET /api/health`.
+Private-key (mTLS client-certificate) login is available for the UI when
+Caddy forwards a verified certificate: `POST /api/auth/private-key` +
+`GET /api/auth/private-key/status`, off by default, allowlist outside the
+repo, bot tokens and local auto-login unchanged as fallback. See
+[docs/PRIVATE-KEY-LOGIN.md](docs/PRIVATE-KEY-LOGIN.md).
 Envelope `{data, meta?}`; errors `{error:{code,message}}`.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | public liveness + seq |
+| GET | `/api/auth/private-key/status` | private-key login availability for this certificate |
+| POST | `/api/auth/private-key` | sign in with a verified, allowlisted client certificate (session token) |
+| POST | `/api/auth/logout` | revoke the presented session token |
 | GET | `/api/me` | who this token is |
 | GET | `/api/bots` | bots + last seen |
 | GET/PATCH | `/api/customer` | the shared customer record |

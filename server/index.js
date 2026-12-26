@@ -5,6 +5,7 @@ const path = require('path');
 const store = require('./store');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const pkAuth = require('./private-key-auth');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -112,7 +113,12 @@ function auth(req, res, next) {
   let bot = db().bots.find(b => b.token_hash && b.token_hash === hash);
   if (!bot) {
     const sess = (db().sessions || []).find(x => x.token_hash === hash && new Date(x.expires_at) > new Date());
-    if (sess) bot = db().bots.find(b => b.id === sess.bot_id);
+    // Private-key sessions stay valid only while the allowlist still maps
+    // that certificate to that bot (removing an entry revokes the session).
+    if (sess && sess.auth_method === 'private-key' && !pkAuth.sessionStillValid(sess, pkConfig())) {
+      db().sessions = db().sessions.filter(x => x !== sess);
+      store.save();
+    } else if (sess) bot = db().bots.find(b => b.id === sess.bot_id);
   }
   if (!bot) {
     if (!rateOk('authfail:' + req.socket.remoteAddress, 600)) return res.status(429).json({ error: { code: 'rate_limited', message: 'too many failed auth attempts' } });
@@ -141,6 +147,50 @@ function parseMentions(text) {
 const slug = s => String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 
 app.get('/api/health', (req, res) => res.json({ data: { ok: true, app: 'tendril', version: '0.1.0', seq: db().seq, projects: db().projects.length } }));
+// Private-key (mTLS client-certificate) login. Caddy verifies the
+// certificate and forwards X-Private-Key-* headers; server/private-key-auth.js
+// decides whether to believe them (trusted peer + proxy secret + verified
+// flag + allowlist outside the repo; disabled by default, fails closed).
+// Bot Bearer tokens and the local auto-login below remain as fallback.
+let pkReasonLogged = null;
+function pkConfig() {
+  const cfg = pkAuth.loadConfig();
+  const reason = cfg.enabled ? null : cfg.reason;
+  if (reason !== pkReasonLogged) {
+    pkReasonLogged = reason;
+    if (reason && process.env.TENDRIL_PRIVATE_KEY_LOGIN === '1')
+      console.error(JSON.stringify({ level: 'error', msg: 'private-key login disabled: ' + reason }));
+  }
+  return cfg;
+}
+function issueSession(botId, days, extra) {
+  const token = 'tdl_' + (extra?.auth_method === 'private-key' ? 'pk_' : 'ui_') + crypto.randomBytes(24).toString('hex');
+  db().sessions = (db().sessions || []).filter(x => new Date(x.expires_at) > new Date());
+  db().sessions.push({ token_hash: store.hashToken(token), bot_id: botId, created_at: new Date().toISOString(), expires_at: new Date(Date.now() + days * 864e5).toISOString(), ...(extra || {}) });
+  store.save();
+  return token;
+}
+app.get('/api/auth/private-key/status', (req, res) => {
+  const cfg = pkConfig();
+  const idn = pkAuth.resolveIdentity(req.headers, req.socket.remoteAddress, cfg);
+  const bot = idn && db().bots.find(b => b.id === idn.bot);
+  res.json({ data: { enabled: cfg.enabled, available: !!bot, bot: bot ? bot.id : null, role: bot ? bot.role : null } });
+});
+app.post('/api/auth/private-key', (req, res) => {
+  const deny = () => {
+    if (!rateOk('pkfail:' + req.socket.remoteAddress, 600)) return res.status(429).json({ error: { code: 'rate_limited', message: 'too many failed auth attempts' } });
+    return res.status(401).json({ error: { code: 'unauthenticated', message: 'Private-key login not available for this certificate' } });
+  };
+  // The certificate is ambient, so require a custom header (login CSRF) and
+  // reject cross-site fetches, like WriterPal.
+  if (req.get('x-private-key-login') !== '1') return deny();
+  if (String(req.get('sec-fetch-site') || '') === 'cross-site') return deny();
+  const idn = pkAuth.resolveIdentity(req.headers, req.socket.remoteAddress, pkConfig());
+  const bot = idn && db().bots.find(b => b.id === idn.bot);
+  if (!bot) return deny();
+  const token = issueSession(bot.id, 7, { auth_method: 'private-key', cert_cn: idn.cn, cert_subject: idn.subject, cert_fingerprint: idn.fingerprint });
+  res.json({ data: { token, bot: bot.id, role: bot.role, auth: 'private-key' } });
+});
 // Ryan's UI is local-only for now: auto-login as emroy from private addresses.
 // Bots always use API tokens. If Tendril is ever deployed publicly, set
 // TENDRIL_PUBLIC=1 to disable this and use passkey login for Ryan instead.
@@ -151,16 +201,21 @@ function isPrivateIp(ip) {
 app.post('/api/ui-session', (req, res) => {
   if (process.env.TENDRIL_PUBLIC === '1') return res.status(403).json({ error: { code: 'forbidden', message: 'Auto-login disabled in public deployment; passkey login required' } });
   if (!isPrivateIp(req.socket.remoteAddress)) return res.status(403).json({ error: { code: 'forbidden', message: 'Auto-login is local-network only' } });
-  const token = 'tdl_ui_' + crypto.randomBytes(24).toString('hex');
-  db().sessions = (db().sessions || []).filter(x => new Date(x.expires_at) > new Date());
-  db().sessions.push({ token_hash: store.hashToken(token), bot_id: 'emroy', created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 30 * 864e5).toISOString() });
-  store.save();
+  const token = issueSession('emroy', 30);
   res.json({ data: { token, bot: 'emroy', auto: true } });
 });
 app.use('/api', auth);
 app.use('/api', idempotency);
 
 app.get('/api/me', (req, res) => res.json({ data: pubBot(req.bot) }));
+app.post('/api/auth/logout', (req, res) => {
+  const h = req.get('authorization') || '';
+  const hash = store.hashToken(h.startsWith('Bearer ') ? h.slice(7).trim() : '');
+  const before = (db().sessions || []).length;
+  db().sessions = (db().sessions || []).filter(x => x.token_hash !== hash);
+  if (db().sessions.length !== before) store.save();
+  res.json({ data: { logged_out: true } });
+});
 app.get('/api/metrics', (req, res) => {
   if (req.bot.role !== 'owner') return res.status(403).json({ error: { code: 'forbidden', message: 'Owner only' } });
   const sorted = [...durations].sort((a, b) => a - b);
