@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const store = require('./store');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -11,8 +12,78 @@ const HOST = process.env.HOST || '0.0.0.0';
 store.load();
 const db = () => store.db;
 
+// --- Audit-32 hardening: request ids, structured logs, p95 ring, compression,
+// security headers, generous rate limits. Real traffic: ~5 bot watchers polling
+// every ~30s (~10/min total), UI long-poll 25s, hourly checks. Limits below are
+// ~1000x that; a 429 freezes bots by rule, so they must never trip in normal use.
+const durations = [];
+const rateBuckets = new Map();
+function rateOk(key, limit) {
+  const now = Date.now(), win = Math.floor(now / 60000);
+  const k = key + ':' + win;
+  const n = (rateBuckets.get(k) || 0) + 1;
+  rateBuckets.set(k, n);
+  if (rateBuckets.size > 10000) for (const key2 of rateBuckets.keys()) if (!key2.endsWith(':' + win)) rateBuckets.delete(key2);
+  return n <= limit;
+}
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  req.id = crypto.randomBytes(6).toString('hex');
+  const t0 = process.hrtime.bigint();
+  res.set({ 'X-Request-Id': req.id, 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+  res.on('finish', () => {
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    durations.push(ms); if (durations.length > 1000) durations.shift();
+    if (!req.path.startsWith('/api/watch') && !req.path.startsWith('/api/events'))
+      console.log(JSON.stringify({ t: new Date().toISOString(), level: 'info', id: req.id, method: req.method, path: req.path, status: res.statusCode, ms: Math.round(ms * 10) / 10, bot: req.bot?.id || null }));
+  });
+  // Brotli/gzip JSON responses >1KB when the client accepts it. Downloads/SSE untouched.
+  const origJson = res.json.bind(res);
+  res.json = body => {
+    const text = JSON.stringify(body);
+    const enc = String(req.get('accept-encoding') || '');
+    if (text.length > 1024 && /(^|,)\s*(br|gzip)\b/.test(enc)) {
+      const useBr = /(^|,)\s*br\b/.test(enc);
+      const buf = useBr ? zlib.brotliCompressSync(text) : zlib.gzipSync(text);
+      res.set({ 'Content-Encoding': useBr ? 'br' : 'gzip', 'Content-Type': 'application/json; charset=utf-8', Vary: 'Accept-Encoding' });
+      return res.send(buf);
+    }
+    return origJson(body);
+  };
+  next();
+});
 app.use(express.json({ limit: '25mb' }));
-app.use(express.static(path.join(__dirname, '..', 'public')));
+app.use((err, req, res, next) => err ? res.status(422).json({ error: { code: 'validation', message: 'invalid JSON body' } }) : next());
+app.use(express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h', etag: true }));
+// Optional pagination: defaults unchanged for existing bots; limit/offset opt-in.
+function paginate(req, res, rows) {
+  if (req.query.limit === undefined && req.query.offset === undefined) return rows;
+  const offset = Math.max(0, Number(req.query.offset || 0) || 0);
+  const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 100) || 100));
+  res.locals.pageMeta = { total: rows.length, limit, offset };
+  return rows.slice(offset, offset + limit);
+}
+function sendList(req, res, rows, extraMeta) {
+  const data = paginate(req, res, rows);
+  const meta = { ...(extraMeta || {}), ...(res.locals.pageMeta || {}) };
+  return res.json(Object.keys(meta).length ? { data, meta } : { data });
+}
+// Optional Idempotency-Key on mutating calls: replay the first response for 10 min.
+const idemCache = new Map();
+function idempotency(req, res, next) {
+  const key = req.get('idempotency-key');
+  if (!key || !['POST', 'PATCH', 'DELETE', 'PUT'].includes(req.method)) return next();
+  const ck = req.bot.id + ':' + req.method + ':' + req.path + ':' + key;
+  const hit = idemCache.get(ck);
+  if (hit && Date.now() - hit.at < 600000) return res.status(hit.status).json(hit.body);
+  const origJson = res.json.bind(res);
+  res.json = body => { idemCache.set(ck, { at: Date.now(), status: res.statusCode, body }); return origJson(body); };
+  next();
+}
+function safeUploadPath(stored) {
+  const file = path.resolve(store.UPLOAD_DIR, path.basename(String(stored || '')));
+  return file.startsWith(path.resolve(store.UPLOAD_DIR) + path.sep) ? file : null;
+}
 
 const waiters = new Set();
 function notify(ev) {
@@ -43,9 +114,16 @@ function auth(req, res, next) {
     const sess = (db().sessions || []).find(x => x.token_hash === hash && new Date(x.expires_at) > new Date());
     if (sess) bot = db().bots.find(b => b.id === sess.bot_id);
   }
-  if (!bot) return res.status(401).json({ error: { code: 'unauthenticated', message: 'Invalid token' } });
-  bot.last_seen_at = new Date().toISOString();
-  store.save();
+  if (!bot) {
+    if (!rateOk('authfail:' + req.socket.remoteAddress, 600)) return res.status(429).json({ error: { code: 'rate_limited', message: 'too many failed auth attempts' } });
+    return res.status(401).json({ error: { code: 'unauthenticated', message: 'Invalid token' } });
+  }
+  if (!rateOk('bot:' + bot.id, 10000)) return res.status(429).json({ error: { code: 'rate_limited', message: 'rate limit exceeded' } });
+  // Throttle last_seen writes: previously every request rewrote all of db.json.
+  if (!bot.last_seen_at || Date.now() - new Date(bot.last_seen_at) > 60000) {
+    bot.last_seen_at = new Date().toISOString();
+    store.save();
+  }
   req.bot = bot;
   next();
 }
@@ -80,8 +158,15 @@ app.post('/api/ui-session', (req, res) => {
   res.json({ data: { token, bot: 'emroy', auto: true } });
 });
 app.use('/api', auth);
+app.use('/api', idempotency);
 
 app.get('/api/me', (req, res) => res.json({ data: pubBot(req.bot) }));
+app.get('/api/metrics', (req, res) => {
+  if (req.bot.role !== 'owner') return res.status(403).json({ error: { code: 'forbidden', message: 'Owner only' } });
+  const sorted = [...durations].sort((a, b) => a - b);
+  const pct = q => sorted.length ? Math.round(sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] * 10) / 10 : null;
+  res.json({ data: { requests_sampled: sorted.length, p50_ms: pct(0.5), p95_ms: pct(0.95), p99_ms: pct(0.99), seq: db().seq, uptime_s: Math.round(process.uptime()) } });
+});
 app.get('/api/bots', (req, res) => res.json({ data: db().bots.map(pubBot) }));
 // Owner-only: plaintext bot tokens for Ryan's interface (local deployment).
 const TOKENS_PATH = path.join(store.DATA_DIR, 'tokens.local.json');
@@ -114,14 +199,17 @@ app.patch('/api/customer', (req, res) => {
   res.json({ data: db().customer });
 });
 
+let projCache = { key: '', data: null };
 app.get('/api/projects', (req, res) => {
-  const data = db().projects.map(p => ({
-    ...p,
-    message_count: db().messages.filter(m => m.project_id === p.id).length,
-    resource_count: db().resources.filter(r => r.project_id === p.id).length,
-    last_seq: Math.max(0, ...db().events.filter(e => e.project_id === p.id).map(e => e.seq)),
-  }));
-  res.json({ data });
+  const key = [db().seq, db().messages.length, db().resources.length, db().projects.length].join(':');
+  if (projCache.key !== key) {
+    const counts = new Map(db().projects.map(p => [p.id, { message_count: 0, resource_count: 0, last_seq: 0 }]));
+    for (const m of db().messages) { const c = counts.get(m.project_id); if (c) c.message_count++; }
+    for (const r of db().resources) { const c = counts.get(r.project_id); if (c) c.resource_count++; }
+    for (const e of db().events) { const c = counts.get(e.project_id); if (c && e.seq > c.last_seq) c.last_seq = e.seq; }
+    projCache = { key, data: db().projects.map(p => ({ ...p, ...counts.get(p.id) })) };
+  }
+  sendList(req, res, projCache.data);
 });
 app.post('/api/projects', (req, res) => {
   const name = String(req.body?.name || '').trim();
@@ -164,7 +252,7 @@ app.patch('/api/projects/:id', (req, res) => {
 app.get('/api/projects/:id/messages', (req, res) => {
   if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
   const since = Number(req.query.since || 0);
-  res.json({ data: db().messages.filter(m => m.project_id === req.params.id && m.seq > since) });
+  sendList(req, res, db().messages.filter(m => m.project_id === req.params.id && m.seq > since));
 });
 app.post('/api/projects/:id/messages', (req, res) => {
   const p = project(req.params.id);
@@ -202,7 +290,7 @@ app.post('/api/projects/:id/messages/:seq/move', (req, res) => {
 
 app.get('/api/projects/:id/resources', (req, res) => {
   if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
-  res.json({ data: db().resources.filter(r => r.project_id === req.params.id) });
+  sendList(req, res, db().resources.filter(r => r.project_id === req.params.id));
 });
 app.post('/api/projects/:id/resources', (req, res) => {
   const p = project(req.params.id);
@@ -237,7 +325,7 @@ app.get('/api/resources/:id/download', (req, res) => {
   const r = db().resources.find(x => x.id === req.params.id);
   if (!r) return res.status(404).json({ error: { code: 'not_found', message: 'resource not found' } });
   if (r.kind === 'note') return res.type('text/plain').send(r.body || '');
-  const file = path.join(store.UPLOAD_DIR, r.stored_name);
+  const file = safeUploadPath(r.stored_name); if (!file) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   if (!fs.existsSync(file)) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   res.type(r.mime).set('Content-Disposition', `inline; filename="${r.filename}"`).sendFile(file);
 });
@@ -308,7 +396,7 @@ app.delete('/api/archive/categories/:id', (req, res) => {
 app.get('/api/archive/categories/:id/items', (req, res) => {
   const c = ownCat(req, req.params.id);
   if (!c) return notFound(res, 'category');
-  res.json({ data: db().archive_items.filter(i => i.category_id === c.id).map(pubItem) });
+  sendList(req, res, db().archive_items.filter(i => i.category_id === c.id).map(pubItem));
 });
 app.post('/api/archive/categories/:id/items', (req, res) => {
   const c = ownCat(req, req.params.id);
@@ -371,7 +459,7 @@ app.delete('/api/archive/items/:id', (req, res) => {
 });
 function sendArchiveItem(res, i) {
   if (i.kind === 'note') return res.type('text/plain').send(i.body || '');
-  const file = path.join(store.UPLOAD_DIR, i.stored_name);
+  const file = safeUploadPath(i.stored_name); if (!file) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   if (!fs.existsSync(file)) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   res.type(i.mime).set('Content-Disposition', `inline; filename="${i.filename}"`).sendFile(file);
 }
@@ -416,7 +504,7 @@ app.get('/api/search', (req, res) => {
 app.get('/api/inbox', (req, res) => {
   const since = Number(req.query.since || 0);
   const data = db().events.filter(e => e.seq > since && isMention(e, req.bot.id));
-  res.json({ data, meta: { seq: db().seq, unread: data.length } });
+  sendList(req, res, data, { seq: db().seq, unread: data.length });
 });
 
 app.get('/api/watch', (req, res) => {
@@ -442,7 +530,25 @@ app.get('/api/events', (req, res) => {
 
 app.use('/api', (req, res) => res.status(404).json({ error: { code: 'not_found', message: 'route not found' } }));
 
+function dailyBackup() {
+  if (process.env.TENDRIL_NO_BACKUP === '1') return;
+  try {
+    const dest = path.join(path.dirname(store.DATA_DIR), 'backups', 'tendril-auto-' + new Date().toISOString().slice(0, 10));
+    if (!fs.existsSync(dest)) { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.cpSync(store.DATA_DIR, dest, { recursive: true }); }
+    const root = path.dirname(dest);
+    for (const name of fs.readdirSync(root)) {
+      if (!name.startsWith('tendril-auto-')) continue;
+      const full = path.join(root, name);
+      if (Date.now() - fs.statSync(full).mtimeMs > 14 * 864e5) fs.rmSync(full, { recursive: true, force: true });
+    }
+  } catch (e) { console.error(JSON.stringify({ level: 'error', msg: 'backup failed', error: String(e) })); }
+}
 if (require.main === module) {
-  app.listen(PORT, HOST, () => console.log(`Tendril listening on http://${HOST}:${PORT} (seq ${db().seq})`));
+  const server = app.listen(PORT, HOST, () => console.log(JSON.stringify({ level: 'info', msg: 'tendril listening', host: HOST, port: Number(PORT), seq: db().seq })));
+  server.headersTimeout = 10000;
+  server.requestTimeout = 120000; // > max /api/watch long-poll (55s)
+  server.keepAliveTimeout = 5000;
+  dailyBackup();
+  setInterval(dailyBackup, 864e5).unref();
 }
 module.exports = app;
