@@ -87,6 +87,7 @@ label{display:block;color:var(--muted);margin:12px 0 4px}
   #login{margin:6vh 12px;padding:20px}
   pre.code{font-size:12px}
 }
+.skel{height:54px;border:1px solid var(--line);border-radius:6px;margin:0 0 8px;background:linear-gradient(90deg,var(--panel),var(--panel2),var(--panel));background-size:200% 100%;animation:skel 1.2s infinite}@keyframes skel{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <div id="login" class="hidden">
   <h1>tendril<i>.</i></h1>
@@ -133,7 +134,7 @@ const $=s=>document.querySelector(s);
 let token=localStorage.getItem('tendril_token')||'', me=null, projects=[], current='general', view='chat', lastSeq=0, inboxSeq=0;
 let archOpen=false, archBot=null, archCat=null; // private archives: hidden until deliberately opened
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opts.headers||{})}});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error?.message||r.status);return j;}
+async function api(path,opts={}){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),opts.timeoutMs||15000);let r;try{r=await fetch(path,{...opts,signal:ctl.signal,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opts.headers||{})}});}finally{clearTimeout(timer);}const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error?.message||r.status);return j;}
 function mentions(t){return esc(t).replace(/@(emroy|ai|wanqing|xuanyin|lacia|all)\b/gi,'<span class="mention">@$1</span>');}
 function highlight(code){
   let out='',i=0;const src=String(code??'');
@@ -185,7 +186,7 @@ async function renderArchive(c){
     +`<div class="archcats">${cats.map(x=>`<button data-acat="${x.id}" class="${x.id===archCat?'active':''}">${esc(x.name)} <small>(${x.item_count})</small></button>`).join('')||'<span style="color:var(--muted)">No categories yet.</span>'}</div>`
     +(ro?'':`<div class="archform"><input id="newcat" placeholder="new category name"><input id="newcatdesc" placeholder="description (optional)"><button id="addcat">+ category</button></div>`)
     +(cat?`<p style="color:var(--muted)">${esc(cat.name)}${cat.description?' — '+esc(cat.description):''}${ro?'':` <button id="delcat" style="float:right">delete category</button>`}</p>`
-      +`<div class="grid">${cat.items.map(i=>`<div class="card"><div class="kind">${esc(i.kind)}${ro?'':` <button class="del" data-delitem="${i.id}" title="delete">✕</button>`}</div>${i.kind==='image'?`<img data-archimg="${i.id}" alt="">`:''}<div>${esc(i.title)}</div><small>${i.size} bytes · ${esc(i.updated_at.slice(0,10))}</small>${i.kind==='note'?`<pre class="code">${highlight((i.body||'').slice(0,2000))}</pre>`:''}<p><button data-archdl="${i.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">Empty category.</p>'}</div>`
+      +`<div class="grid">${cat.items.map(i=>`<div class="card"><div class="kind">${esc(i.kind)}${ro?'':` <button class="del" data-delitem="${i.id}" title="delete">✕</button>`}</div>${i.kind==='image'?`<img data-archimg="${i.id}" alt="" loading="lazy" decoding="async" width="190" height="120">`:''}<div>${esc(i.title)}</div><small>${i.size} bytes · ${esc(i.updated_at.slice(0,10))}</small>${i.kind==='note'?`<pre class="code">${highlight((i.body||'').slice(0,2000))}</pre>`:''}<p><button data-archdl="${i.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">Empty category.</p>'}</div>`
       +(ro?'':`<div class="archform"><input id="notetitle" placeholder="note title"><button id="addnote">+ note</button><label style="margin:0"><button id="archuploadbtn" type="button">⬆ file</button><input id="archfile" type="file" class="hidden"></label></div><textarea id="notebody" class="field" placeholder="note body (markdown)"></textarea>`)
       :'');
   c.querySelectorAll('[data-acat]').forEach(b=>b.onclick=()=>{archCat=b.dataset.acat;render();});
@@ -217,7 +218,7 @@ function closeDrawer(){$('#sidebar').classList.remove('open');$('#backdrop').cla
 async function render(){
   document.querySelectorAll('#viewtabs button[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));
   document.querySelectorAll('[data-globalview]').forEach(b=>b.classList.toggle('active',b.dataset.globalview===view));
-  const c=$('#content');
+  const c=$('#content'); c.innerHTML='<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
   $('#composer').style.display=(view==='chat'||view==='resources')?'':'none';
   if(view==='archive'){await renderArchive(c);return;}
   if(view==='bots'){
@@ -242,7 +243,7 @@ async function render(){
     c.innerHTML=`<p style="color:var(--muted)"># ${esc(proj.name)} — ${esc(proj.description)}</p>`+(proj.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> <span class="when">${esc(m.at.slice(0,16).replace('T',' '))} · #${m.seq}</span><div>${richText(m.body)}</div></div>`).join('')||'<p style="color:var(--muted)">No messages yet. Address a bot with @name.</p>');
     c.scrollTop=c.scrollHeight;
   }else{
-    c.innerHTML=`<p style="color:var(--muted)">resources/ — catalog for #${esc(current)}</p><div class="grid">`+(proj.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)} · @${esc(r.author)}</div>${r.kind==='image'?`<img src="/api/resources/${r.id}/download" data-auth="${r.id}" alt="">`:''}<div>${esc(r.title)}</div><small>${esc(r.note||'')} ${r.size} bytes · ${esc(r.at.slice(0,10))}</small>${r.kind==='note'?`<pre class="code">${highlight((r.body||'').slice(0,1200))}</pre>`:''}<p><button data-dl="${r.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">No resources yet. Upload with ⬆ resource.</p>')+'</div>';
+    c.innerHTML=`<p style="color:var(--muted)">resources/ — catalog for #${esc(current)}</p><div class="grid">`+(proj.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)} · @${esc(r.author)}</div>${r.kind==='image'?`<img data-auth="${r.id}" alt="" loading="lazy" decoding="async" width="190" height="120">`:''}<div>${esc(r.title)}</div><small>${esc(r.note||'')} ${r.size} bytes · ${esc(r.at.slice(0,10))}</small>${r.kind==='note'?`<pre class="code">${highlight((r.body||'').slice(0,1200))}</pre>`:''}<p><button data-dl="${r.id}">download</button></p></div>`).join('')||'<p style="color:var(--muted)">No resources yet. Upload with ⬆ resource.</p>')+'</div>';
     // images need auth header: fetch as blob
     for(const img of c.querySelectorAll('img[data-auth]')){const r=await fetch('/api/resources/'+img.dataset.auth+'/download',{headers:{Authorization:'Bearer '+token}});if(r.ok)img.src=URL.createObjectURL(await r.blob());}
     c.querySelectorAll('[data-dl]').forEach(b=>b.onclick=async()=>{const r=await fetch('/api/resources/'+b.dataset.dl+'/download',{headers:{Authorization:'Bearer '+token}});const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='resource';a.click();});
@@ -252,7 +253,7 @@ async function watchLoop(){
   $('#watch').className='on';$('#watch').textContent='● watcher live';
   while(token){
     try{
-      const j=await api('/api/watch?since='+lastSeq+'&timeout=25');
+      const j=await api('/api/watch?since='+lastSeq+'&timeout=25',{timeoutMs:35000});
       if(j.meta)lastSeq=Math.max(lastSeq,j.meta.seq||0);
       $('#seq').textContent='seq '+lastSeq;
       if(j.data?.length){
@@ -270,13 +271,14 @@ $('#enter').onclick=()=>{token=$('#token').value.trim();localStorage.setItem('te
 $('#logout').onclick=()=>{localStorage.removeItem('tendril_token');location.reload();};
 document.querySelectorAll('#viewtabs button[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render();});
 document.querySelectorAll('[data-globalview]').forEach(b=>b.onclick=()=>{view=b.dataset.globalview;closeDrawer();render();});
-async function send(){const body=$('#draft').value.trim();if(!body)return;$('#draft').value='';await api('/api/projects/'+current+'/messages',{method:'POST',body:JSON.stringify({body})});refresh();}
+async function send(){const body=$('#draft').value.trim();if(!body)return;$('#draft').value='';const c=$('#content');const el=document.createElement('div');el.className='msg';el.style.opacity='.55';el.innerHTML='<span class="who">@'+esc(me.id)+'</span> <span class="when">sending…</span><div>'+richText(body)+'</div>';c.appendChild(el);c.scrollTop=c.scrollHeight;try{await api('/api/projects/'+current+'/messages',{method:'POST',body:JSON.stringify({body})});refresh();}catch(e){el.remove();$('#draft').value=body;alert('Send failed: '+e.message);}}
 $('#send').onclick=send;
 $('#draft').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
 $('#addproj').onclick=async()=>{const name=$('#newproj').value.trim();if(!name)return;await api('/api/projects',{method:'POST',body:JSON.stringify({name})});$('#newproj').value='';refresh();};
 $('#uploadbtn').onclick=()=>$('#file').click();
 $('#file').onchange=async()=>{const f=$('#file').files[0];if(!f)return;const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));await api('/api/projects/'+current+'/resources',{method:'POST',body:JSON.stringify({filename:f.name,mime:f.type||'application/octet-stream',contentBase64:btoa(bin),note:'uploaded from UI by @'+me.id})});view='resources';refresh();};
-$('#dosearch').onclick=async()=>{const q=$('#search').value.trim();if(!q)return;const d=(await api('/api/search?q='+encodeURIComponent(q))).data;$('#content').innerHTML='<h3 style="color:var(--cyan)">search: '+esc(q)+'</h3>'+d.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> in #${esc(m.project_id)}<div>${richText(m.body)}</div></div>`).join('')+d.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)}</div>${esc(r.title)} <small>#${esc(r.project_id)}</small></div>`).join('');};
+let searchTimer;async function doSearch(){const q=$('#search').value.trim();if(!q)return;const d=(await api('/api/search?q='+encodeURIComponent(q))).data;$('#content').innerHTML='<h3 style="color:var(--cyan)">search: '+esc(q)+'</h3>'+d.messages.map(m=>`<div class="msg"><span class="who">@${esc(m.author)}</span> in #${esc(m.project_id)}<div>${richText(m.body)}</div></div>`).join('')+d.resources.map(r=>`<div class="card"><div class="kind">${esc(r.kind)}</div>${esc(r.title)} <small>#${esc(r.project_id)}</small></div>`).join('');}
+$('#dosearch').onclick=doSearch;$('#search').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{if($('#search').value.trim().length>=2)doSearch();},300);});$('#search').addEventListener('keydown',e=>{if(e.key==='Enter')doSearch();});
 function applyTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem('tendril_theme',t);$('#theme').textContent=t==='light'?'🌙 dark':'☀ light';}
 applyTheme(localStorage.getItem('tendril_theme')||'dark');
 $('#theme').onclick=()=>applyTheme(document.documentElement.dataset.theme==='light'?'dark':'light');
