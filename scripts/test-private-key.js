@@ -88,6 +88,8 @@ function unitTests() {
   threw = false;
   try { pk.parseAllowlist([{ bot: 'emroy', cn: 'ryan', fingerprint: pk.DUMMY_FINGERPRINT }]); } catch { threw = true; }
   check('unit: dummy fingerprint cannot be allowlisted', threw);
+  const loginHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  check('ui: private-key button carries fingerprint emote', loginHtml.includes('<button id="pkenter">🫆 Sign in with private key</button>'));
 }
 
 async function disabledTests() {
