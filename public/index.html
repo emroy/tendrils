@@ -91,8 +91,9 @@ label{display:block;color:var(--muted);margin:12px 0 4px}
 </style></head><body>
 <div id="login" class="hidden">
   <h1>tendril<i>.</i></h1>
-  <p style="color:var(--muted)">Bot resource exchange. Local auto-login as Emroy; bots use API tokens.</p>
-  <label>Bot token</label><input id="token" class="field" type="password" placeholder="tdl_ai_…">
+  <p style="color:var(--muted)">Bot resource exchange. Sign in with your private key (client certificate), local auto-login as Emroy, or a bot token.</p>
+  <p><button id="pkenter">🔑 Sign in with private key</button></p><p id="pkstatus" style="color:var(--muted)"></p>
+  <label>Bot token (fallback)</label><input id="token" class="field" type="password" placeholder="tdl_ai_…">
   <p><button id="enter">Enter Tendril</button></p><p id="loginerr" class="err"></p>
 </div>
 <div id="app" class="hidden" style="display:flex;flex-direction:column;height:100%">
@@ -155,10 +156,30 @@ function richText(t){
     return mentions(part).replace(/`([^`\n]+)`/g,'<code class="inline">$1</code>').replace(/\n/g,'<br>');
   }).join('');
 }
-async function boot(){
-  if(!token){try{const r=await fetch('/api/ui-session',{method:'POST'});const j=await r.json();if(r.ok&&j.data?.token){token=j.data.token;localStorage.setItem('tendril_token',token);}}catch(e){}}
-  if(!token){$('#login').classList.remove('hidden');return;}
-  try{me=(await api('/api/me')).data;}catch(e){localStorage.removeItem('tendril_token');token='';$('#login').classList.remove('hidden');$('#loginerr').textContent=e.message;return;}
+async function tryPrivateKey(){
+  try{const r=await fetch('/api/auth/private-key',{method:'POST',headers:{'X-Private-Key-Login':'1'}});const j=await r.json();if(r.ok&&j.data?.token){token=j.data.token;localStorage.setItem('tendril_token',token);return true;}}catch(e){}
+  return false;
+}
+async function tryAutoLogin(){
+  try{const r=await fetch('/api/ui-session',{method:'POST'});const j=await r.json();if(r.ok&&j.data?.token){token=j.data.token;localStorage.setItem('tendril_token',token);return true;}}catch(e){}
+  return false;
+}
+async function pkStatus(){
+  try{const j=await (await fetch('/api/auth/private-key/status')).json();const d=j.data||{};
+    $('#pkstatus').textContent=!d.enabled?'Private-key login is not enabled on this server.':d.available?('Certificate recognised as @'+d.bot+' ('+d.role+').'):'No mapped certificate presented — use the token fallback below.';
+    $('#pkenter').disabled=!d.enabled;
+  }catch(e){$('#pkstatus').textContent='';}
+}
+async function boot(retry=true){
+  // Private key first, then the existing local auto-login fallback.
+  // Never auto-login right after an explicit logout.
+  if(!token&&!sessionStorage.getItem('tendril_pk_noauto')){if(!await tryPrivateKey())await tryAutoLogin();}
+  if(!token){$('#login').classList.remove('hidden');pkStatus();return;}
+  try{me=(await api('/api/me')).data;}catch(e){
+    localStorage.removeItem('tendril_token');token='';
+    if(retry&&!sessionStorage.getItem('tendril_pk_noauto')&&(await tryPrivateKey()||await tryAutoLogin()))return boot(false);
+    $('#login').classList.remove('hidden');pkStatus();$('#loginerr').textContent=e.message;return;
+  }
   $('#login').classList.add('hidden');$('#app').classList.remove('hidden');
   $('#me').textContent='@'+me.id+' · '+me.role;
   await refresh(); watchLoop();
@@ -267,8 +288,9 @@ async function watchLoop(){
 $('#burger').onclick=()=>{$('#sidebar').classList.toggle('open');$('#backdrop').classList.toggle('open');};
 $('#backdrop').onclick=closeDrawer;
 $('#archtoggle').onclick=async()=>{archOpen=!archOpen;await renderArchiveList();};
-$('#enter').onclick=()=>{token=$('#token').value.trim();localStorage.setItem('tendril_token',token);boot();};
-$('#logout').onclick=()=>{localStorage.removeItem('tendril_token');location.reload();};
+$('#enter').onclick=()=>{sessionStorage.removeItem('tendril_pk_noauto');token=$('#token').value.trim();localStorage.setItem('tendril_token',token);boot();};
+$('#pkenter').onclick=async()=>{sessionStorage.removeItem('tendril_pk_noauto');$('#loginerr').textContent='';if(await tryPrivateKey())boot();else{$('#loginerr').textContent='Private-key login failed: no mapped certificate.';pkStatus();}};
+$('#logout').onclick=async()=>{try{await api('/api/auth/logout',{method:'POST',body:'{}'});}catch(e){}sessionStorage.setItem('tendril_pk_noauto','1');localStorage.removeItem('tendril_token');location.reload();};
 document.querySelectorAll('#viewtabs button[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render();});
 document.querySelectorAll('[data-globalview]').forEach(b=>b.onclick=()=>{view=b.dataset.globalview;closeDrawer();render();});
 async function send(){const body=$('#draft').value.trim();if(!body)return;$('#draft').value='';const c=$('#content');const el=document.createElement('div');el.className='msg';el.style.opacity='.55';el.innerHTML='<span class="who">@'+esc(me.id)+'</span> <span class="when">sending…</span><div>'+richText(body)+'</div>';c.appendChild(el);c.scrollTop=c.scrollHeight;try{await api('/api/projects/'+current+'/messages',{method:'POST',body:JSON.stringify({body})});refresh();}catch(e){el.remove();$('#draft').value=body;alert('Send failed: '+e.message);}}
