@@ -88,6 +88,13 @@ function safeUploadPath(stored) {
 
 const waiters = new Set();
 function notify(ev) {
+  // Soft-archived items stop waking watchers (archive audit events still do).
+  if (ev.ref_id && !String(ev.type).startsWith('archive.')) {
+    const hit = db().messages.find(m => m.id === ev.ref_id && m.archived_at)
+      || db().resources.find(r => r.id === ev.ref_id && r.archived_at)
+      || db().projects.find(pr => pr.id === ev.ref_id && pr.archived_at);
+    if (hit) return;
+  }
   for (const w of [...waiters]) {
     if (ev.seq > w.since && addressedTo(ev, w.botId)) {
       waiters.delete(w);
@@ -146,7 +153,33 @@ function parseMentions(text) {
 }
 const slug = s => String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 
-app.get('/api/health', (req, res) => res.json({ data: { ok: true, app: 'tendril', version: '0.1.0', seq: db().seq, projects: db().projects.length } }));
+// ---- Guarded soft-archive (Phase 3 cleanup) --------------------------------
+// Messages/resources/projects are never hard-deleted here: archiving stamps
+// archived_at/archived_by/archive_reason/archive_batch_id and hides the item
+// from default lists/search/inbox/watch. Explicit ?include_archived=1 reads
+// (verification/export) still see everything. Only owner (emroy) or ai may
+// archive/restore; every applied batch writes an audit event + batch record.
+const includeArchived = req => ['1','true','yes'].includes(String(req.query.include_archived || '').toLowerCase());
+const isArchived = x => !!(x && x.archived_at);
+const canArchive = req => req.bot.role === 'owner' || req.bot.id === 'ai';
+const archiveBatches = () => (db().archive_batches ||= []);
+function archivedRefIds() {
+  const ids = new Set();
+  for (const m of db().messages) if (isArchived(m)) ids.add(m.id);
+  for (const r of db().resources) if (isArchived(r)) ids.add(r.id);
+  for (const pr of db().projects) if (isArchived(pr)) ids.add(pr.id);
+  return ids;
+}
+function visibleEvent(req, e) {
+  if (includeArchived(req)) return true;
+  if (e.ref_id && archivedRefIds().has(e.ref_id)) return false;
+  // Events inside an archived project are hidden too (batch audit events have
+  // project_id null, so they stay visible).
+  const pr = e.project_id && project(e.project_id);
+  return !(pr && isArchived(pr));
+}
+
+app.get('/api/health', (req, res) => res.json({ data: { ok: true, app: 'tendril', version: '0.1.0', seq: db().seq, projects: db().projects.filter(p => !isArchived(p)).length, archived_projects: db().projects.filter(isArchived).length } }));
 // Private-key (mTLS client-certificate) login. Caddy verifies the
 // certificate and forwards X-Private-Key-* headers; server/private-key-auth.js
 // decides whether to believe them (trusted peer + proxy secret + verified
@@ -258,13 +291,13 @@ let projCache = { key: '', data: null };
 app.get('/api/projects', (req, res) => {
   const key = [db().seq, db().messages.length, db().resources.length, db().projects.length].join(':');
   if (projCache.key !== key) {
-    const counts = new Map(db().projects.map(p => [p.id, { message_count: 0, resource_count: 0, last_seq: 0 }]));
-    for (const m of db().messages) { const c = counts.get(m.project_id); if (c) c.message_count++; }
-    for (const r of db().resources) { const c = counts.get(r.project_id); if (c) c.resource_count++; }
+    const counts = new Map(db().projects.map(p => [p.id, { message_count: 0, resource_count: 0, archived_message_count: 0, archived_resource_count: 0, last_seq: 0 }]));
+    for (const m of db().messages) { const c = counts.get(m.project_id); if (c) (isArchived(m) ? c.archived_message_count++ : c.message_count++); }
+    for (const r of db().resources) { const c = counts.get(r.project_id); if (c) (isArchived(r) ? c.archived_resource_count++ : c.resource_count++); }
     for (const e of db().events) { const c = counts.get(e.project_id); if (c && e.seq > c.last_seq) c.last_seq = e.seq; }
     projCache = { key, data: db().projects.map(p => ({ ...p, ...counts.get(p.id) })) };
   }
-  sendList(req, res, projCache.data);
+  sendList(req, res, includeArchived(req) ? projCache.data : projCache.data.filter(p => !isArchived(p)));
 });
 app.post('/api/projects', (req, res) => {
   const name = String(req.body?.name || '').trim();
@@ -279,8 +312,9 @@ app.post('/api/projects', (req, res) => {
 });
 app.get('/api/projects/:id', (req, res) => {
   const p = project(req.params.id);
-  if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
-  res.json({ data: { ...p, messages: db().messages.filter(m => m.project_id === p.id).slice(-200), resources: db().resources.filter(r => r.project_id === p.id) } });
+  if (!p || (isArchived(p) && !includeArchived(req))) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const vis = x => includeArchived(req) || !isArchived(x);
+  res.json({ data: { ...p, messages: db().messages.filter(m => m.project_id === p.id && vis(m)).slice(-200), resources: db().resources.filter(r => r.project_id === p.id && vis(r)) } });
 });
 // Rename a project: display name/description only. The id (slug) is immutable,
 // so existing message/resource references and bot prompts keep working.
@@ -305,13 +339,15 @@ app.patch('/api/projects/:id', (req, res) => {
 });
 
 app.get('/api/projects/:id/messages', (req, res) => {
-  if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  const p = project(req.params.id);
+  if (!p || (isArchived(p) && !includeArchived(req))) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
   const since = Number(req.query.since || 0);
-  sendList(req, res, db().messages.filter(m => m.project_id === req.params.id && m.seq > since));
+  sendList(req, res, db().messages.filter(m => m.project_id === req.params.id && m.seq > since && (includeArchived(req) || !isArchived(m))));
 });
 app.post('/api/projects/:id/messages', (req, res) => {
   const p = project(req.params.id);
   if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  if (isArchived(p)) return res.status(409).json({ error: { code: 'conflict', message: 'project is archived; restore it before posting' } });
   const body = String(req.body?.body || '').trim();
   if (!body) return res.status(422).json({ error: { code: 'validation', message: 'body required' } });
   const mentions = parseMentions(body);
@@ -344,12 +380,14 @@ app.post('/api/projects/:id/messages/:seq/move', (req, res) => {
 });
 
 app.get('/api/projects/:id/resources', (req, res) => {
-  if (!project(req.params.id)) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
-  sendList(req, res, db().resources.filter(r => r.project_id === req.params.id));
+  const p = project(req.params.id);
+  if (!p || (isArchived(p) && !includeArchived(req))) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  sendList(req, res, db().resources.filter(r => r.project_id === req.params.id && (includeArchived(req) || !isArchived(r))));
 });
 app.post('/api/projects/:id/resources', (req, res) => {
   const p = project(req.params.id);
   if (!p) return res.status(404).json({ error: { code: 'not_found', message: 'project not found' } });
+  if (isArchived(p)) return res.status(409).json({ error: { code: 'conflict', message: 'project is archived; restore it before adding resources' } });
   const b = req.body || {};
   let r;
   if (b.kind === 'note') {
@@ -378,11 +416,90 @@ app.post('/api/projects/:id/resources', (req, res) => {
 });
 app.get('/api/resources/:id/download', (req, res) => {
   const r = db().resources.find(x => x.id === req.params.id);
-  if (!r) return res.status(404).json({ error: { code: 'not_found', message: 'resource not found' } });
+  if (!r || (isArchived(r) && !includeArchived(req))) return res.status(404).json({ error: { code: 'not_found', message: 'resource not found' } });
   if (r.kind === 'note') return res.type('text/plain').send(r.body || '');
   const file = safeUploadPath(r.stored_name); if (!file) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   if (!fs.existsSync(file)) return res.status(410).json({ error: { code: 'gone', message: 'file missing on disk' } });
   res.type(r.mime).set('Content-Disposition', `inline; filename="${r.filename}"`).sendFile(file);
+});
+
+// ---- Guarded soft-archive batches ------------------------------------------
+// POST /api/archive-batch {reason, dry_run?, items:[{type,id?,seq?,project_id?}]}
+// POST /api/archive-batch/restore {batch_id? , items? , dry_run?}
+// GET  /api/archive-batches (owner/ai audit list)
+function resolveArchiveItem(it) {
+  if (!it || typeof it !== 'object') return { error: 'item must be an object' };
+  if (it.type === 'project') {
+    const p = project(String(it.id || it.project_id || ''));
+    return p ? { type: 'project', id: p.id, project_id: p.id, obj: p } : { error: 'project not found: ' + (it.id || it.project_id) };
+  }
+  if (it.type === 'message') {
+    const m = it.id ? db().messages.find(x => x.id === it.id)
+      : db().messages.find(x => x.seq === Number(it.seq) && (!it.project_id || x.project_id === it.project_id));
+    return m ? { type: 'message', id: m.id, seq: m.seq, project_id: m.project_id, obj: m } : { error: 'message not found: ' + (it.id || it.seq) };
+  }
+  if (it.type === 'resource') {
+    const r = db().resources.find(x => x.id === it.id);
+    return r ? { type: 'resource', id: r.id, seq: r.seq, project_id: r.project_id, obj: r } : { error: 'resource not found: ' + it.id };
+  }
+  return { error: 'type must be message|resource|project' };
+}
+const pubArchiveItem = r => ({ type: r.type, id: r.id, ...(r.seq !== undefined ? { seq: r.seq } : {}), project_id: r.project_id, archived_at: r.obj.archived_at || null, archive_batch_id: r.obj.archive_batch_id || null });
+function archiveBatch(req, res, action) {
+  if (!canArchive(req)) return res.status(403).json({ error: { code: 'forbidden', message: 'owner or ai only' } });
+  const b = req.body || {};
+  const dryRun = b.dry_run === true;
+  const reason = String(b.reason || '').trim();
+  if (action === 'archive' && !reason) return res.status(422).json({ error: { code: 'validation', message: 'reason required' } });
+  let items = Array.isArray(b.items) ? b.items : [];
+  let sourceBatch = null;
+  if (action === 'restore' && b.batch_id) {
+    sourceBatch = archiveBatches().find(x => x.id === b.batch_id && x.action === 'archive');
+    if (!sourceBatch) return res.status(404).json({ error: { code: 'not_found', message: 'archive batch not found' } });
+    items = sourceBatch.items;
+  }
+  if (!items.length) return res.status(422).json({ error: { code: 'validation', message: 'items required (or batch_id for restore)' } });
+  if (items.length > 5000) return res.status(422).json({ error: { code: 'validation', message: 'batch too large (max 5000)' } });
+  const resolved = [], errors = [], seen = new Set();
+  for (const it of items) {
+    const r = resolveArchiveItem(it);
+    if (r.error) { errors.push(r.error); continue; }
+    const k = r.type + ':' + r.id;
+    if (seen.has(k)) continue;
+    seen.add(k); resolved.push(r);
+  }
+  if (errors.length) return res.status(422).json({ error: { code: 'validation', message: 'unresolved items; nothing changed', details: errors.slice(0, 50) } });
+  if (action === 'archive' && resolved.some(r => r.type === 'project' && r.id === 'general'))
+    return res.status(422).json({ error: { code: 'validation', message: 'general project cannot be archived' } });
+  const target = resolved.filter(r => action === 'archive' ? !isArchived(r.obj) : isArchived(r.obj));
+  const skipped = resolved.filter(r => !target.includes(r)).map(pubArchiveItem);
+  const report = { dry_run: dryRun, action, reason: reason || null, requested: resolved.length, would_change: target.length, skipped_already_in_state: skipped, items: target.map(pubArchiveItem) };
+  if (dryRun) return res.json({ data: report });
+  const batchId = store.id('arcbatch');
+  const now = new Date().toISOString();
+  for (const r of target) {
+    if (action === 'archive') {
+      r.obj.archived_at = now; r.obj.archived_by = req.bot.id;
+      r.obj.archive_reason = reason; r.obj.archive_batch_id = batchId;
+    } else {
+      r.obj.restored_at = now; r.obj.restored_by = req.bot.id;
+      r.obj.restored_from_batch_id = r.obj.archive_batch_id || null;
+      delete r.obj.archived_at; delete r.obj.archived_by;
+      delete r.obj.archive_reason; delete r.obj.archive_batch_id;
+    }
+  }
+  const record = { id: batchId, action, actor: req.bot.id, reason: reason || null, at: now, source_batch_id: sourceBatch ? sourceBatch.id : null, items: target.map(r => ({ type: r.type, id: r.id, ...(r.seq !== undefined ? { seq: r.seq } : {}), project_id: r.project_id })) };
+  archiveBatches().push(record);
+  const ev = store.addEvent(action === 'archive' ? 'archive.batch' : 'archive.restore', req.bot.id, null, [],
+    `${req.bot.id} ${action === 'archive' ? 'archived' : 'restored'} ${target.length} item(s) batch ${batchId}${reason ? ': ' + reason : ''}`, batchId);
+  store.save(); notify(ev);
+  res.json({ data: { ...report, dry_run: false, batch_id: batchId, changed: target.length, audit_seq: ev.seq } });
+}
+app.post('/api/archive-batch', (req, res) => archiveBatch(req, res, 'archive'));
+app.post('/api/archive-batch/restore', (req, res) => archiveBatch(req, res, 'restore'));
+app.get('/api/archive-batches', (req, res) => {
+  if (!canArchive(req)) return res.status(403).json({ error: { code: 'forbidden', message: 'owner or ai only' } });
+  sendList(req, res, [...archiveBatches()].reverse());
 });
 
 // ---- Private bot archives -------------------------------------------------
@@ -549,23 +666,24 @@ app.get('/api/archive/bots/:botId/items/:id/download', ownerOnly404, (req, res) 
 app.get('/api/search', (req, res) => {
   const q = String(req.query.q || '').toLowerCase();
   if (!q) return res.status(422).json({ error: { code: 'validation', message: 'q required' } });
+  const vis = x => includeArchived(req) || !isArchived(x);
   res.json({ data: {
-    messages: db().messages.filter(m => m.body.toLowerCase().includes(q)).slice(-50),
-    resources: db().resources.filter(r => (r.title + ' ' + (r.body || '') + ' ' + r.note).toLowerCase().includes(q)).slice(-50),
-    projects: db().projects.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(q)),
+    messages: db().messages.filter(m => vis(m) && vis(project(m.project_id) || {}) && m.body.toLowerCase().includes(q)).slice(-50),
+    resources: db().resources.filter(r => vis(r) && vis(project(r.project_id) || {}) && (r.title + ' ' + (r.body || '') + ' ' + (r.note || '')).toLowerCase().includes(q)).slice(-50),
+    projects: db().projects.filter(p => vis(p) && (p.name + ' ' + p.description).toLowerCase().includes(q)),
   } });
 });
 
 app.get('/api/inbox', (req, res) => {
   const since = Number(req.query.since || 0);
-  const data = db().events.filter(e => e.seq > since && isMention(e, req.bot.id));
+  const data = db().events.filter(e => e.seq > since && isMention(e, req.bot.id) && visibleEvent(req, e));
   sendList(req, res, data, { seq: db().seq, unread: data.length });
 });
 
 app.get('/api/watch', (req, res) => {
   const since = Number(req.query.since || 0);
   const timeout = Math.min(55, Math.max(1, Number(req.query.timeout || 25))) * 1000;
-  const ready = db().events.filter(e => e.seq > since && e.actor !== req.bot.id);
+  const ready = db().events.filter(e => e.seq > since && e.actor !== req.bot.id && visibleEvent(req, e));
   if (ready.length) return res.json({ data: ready, meta: { seq: db().seq } });
   const w = { since, botId: req.bot.id, resolve: events => res.json({ data: events, meta: { seq: db().seq } }), timer: null };
   w.timer = setTimeout(() => { waiters.delete(w); res.json({ data: [], meta: { seq: db().seq, timeout: true } }); }, timeout);
